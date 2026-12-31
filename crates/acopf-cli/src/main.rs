@@ -1,13 +1,40 @@
 use acopf_core::*;
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: acopf-cli <newton|xb|bx|polar|rect|socp|qc> case.m";
+    let usage =
+        "usage: acopf-cli <newton|xb|bx|polar|rect|socp|qc|profile> case.m [hours.csv|hours.json]";
     let mode = args.next().ok_or(usage)?;
     let file = args.next().ok_or(usage)?;
-    if args.next().is_some() {
+    let profile = args.next();
+    if args.next().is_some() || (mode == "profile") != profile.is_some() {
         return Err(usage.into());
     }
     let c = Case::parse(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)?;
+    if let Some(path) = profile {
+        let data = Profile::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+        let scale = data.peak_factors();
+        let n = c.buses.len();
+        let mut out = vec![[0.; 2]; n * scale.len()];
+        let switched = ProfileFlow::new(&c, Method::Xb)?.solve(&scale, &mut out)?;
+        eprintln!(
+            "interpolated input hours: {}, Q-limit hours: {switched}",
+            data.interpolated.len()
+        );
+        println!("hour_idx,lst_timestamp,demand_mw,scale,bus,vm_pu,va_deg");
+        for (h, row) in out.chunks_exact(n).enumerate() {
+            for (b, &[vm, va]) in c.buses.iter().zip(row) {
+                println!(
+                    "{h},{},{},{},{},{vm},{}",
+                    data.timestamps[h],
+                    data.demand_mw[h],
+                    scale[h],
+                    b.id,
+                    va.to_degrees()
+                );
+            }
+        }
+        return Ok(());
+    }
     let s = match mode.as_str() {
         "newton" => power_flow(&c, Method::Newton, &[]),
         "xb" => power_flow(&c, Method::Xb, &[]),

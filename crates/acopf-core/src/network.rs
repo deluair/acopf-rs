@@ -55,6 +55,9 @@ impl Case {
                 .strip_prefix("mpc.")
                 .and_then(|l| l.split_once('='))
             {
+                if name.contains(['(', '{']) {
+                    return Err(format!("indexed MATPOWER assignment to {name}"));
+                }
                 let value = tail.split_once('=').unwrap().1.trim_start();
                 if fields.insert(name.trim(), value).is_some() {
                     return Err(format!("repeated assignment to {name}"));
@@ -97,12 +100,14 @@ impl Case {
         }
         let rows = |name: &str, min: usize| -> Result<Vec<Vec<f64>>, String> {
             let tail = field(name)?;
-            let data = tail
+            let (data, suffix) = tail
                 .trim_start()
                 .strip_prefix('[')
                 .and_then(|v| v.split_once(']'))
-                .ok_or_else(|| format!("invalid {name}"))?
-                .0;
+                .ok_or_else(|| format!("invalid {name}"))?;
+            if !matches!(suffix.lines().next().unwrap_or_default().trim(), "" | ";") {
+                return Err(format!("unsupported expression after {name}"));
+            }
             data.split([';', '\n'])
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| {
@@ -158,6 +163,7 @@ impl Case {
                 .ok_or_else(|| format!("unknown bus {v}"))
         };
         let mut gens = Vec::new();
+        let mut regulated = vec![false; buses.len()];
         let costs = rows("gencost", 5)?;
         let gr = rows("gen", 10)?;
         if costs.len() != gr.len() {
@@ -169,6 +175,10 @@ impl Case {
             }
             let bus = index(r[0])?;
             if buses[bus].kind != Kind::Pq {
+                if regulated[bus] && buses[bus].vm != r[5] {
+                    return Err(format!("conflicting setpoints at bus {}", buses[bus].id));
+                }
+                regulated[bus] = true;
                 buses[bus].vm = r[5]
             }
             if r[5] <= 0.
@@ -193,6 +203,11 @@ impl Case {
                 c1: if k >= 5 { c[k - 1] * base } else { 0. },
                 c2: if k == 6 { c[4] * base * base } else { 0. },
             });
+        }
+        for (bus, online) in buses.iter_mut().zip(regulated) {
+            if bus.kind == Kind::Pv && !online {
+                bus.kind = Kind::Pq;
+            }
         }
         let mut branches = Vec::new();
         for r in rows("branch", 13)? {
@@ -224,12 +239,14 @@ impl Case {
         if gens.is_empty() {
             return Err("no online generators".into());
         }
-        Ok(Self {
+        let case = Self {
             base,
             buses,
             gens,
             branches,
-        })
+        };
+        case.validate()?;
+        Ok(case)
     }
 }
 
@@ -244,7 +261,11 @@ impl Case {
         {
             return Err("expected positive base, online generation and one reference".into());
         }
+        let mut ids = std::collections::HashSet::with_capacity(n);
         for b in &self.buses {
+            if b.id == 0 || !ids.insert(b.id) {
+                return Err(format!("invalid or duplicate bus id {}", b.id));
+            }
             if ![b.vm, b.va, b.gs, b.bs, b.pd, b.qd, b.vmin, b.vmax]
                 .into_iter()
                 .all(f64::is_finite)
@@ -266,6 +287,14 @@ impl Case {
                 return Err("invalid generator".into());
             }
         }
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut parent: Vec<_> = (0..n).collect();
         for l in &self.branches {
             if l.f >= n
                 || l.t >= n
@@ -277,8 +306,23 @@ impl Case {
                 || l.r.hypot(l.x) == 0.
                 || l.rate < 0.
                 || l.amin > l.amax
+                || l.y().iter().any(|(g, b)| !g.is_finite() || !b.is_finite())
             {
                 return Err("invalid branch".into());
+            }
+            let f = root(&mut parent, l.f);
+            let t = root(&mut parent, l.t);
+            parent[f] = t;
+        }
+        let reference = self
+            .buses
+            .iter()
+            .position(|b| b.kind == Kind::Slack)
+            .unwrap();
+        let island = root(&mut parent, reference);
+        for (i, b) in self.buses.iter().enumerate() {
+            if root(&mut parent, i) != island {
+                return Err(format!("bus {} disconnected from reference", b.id));
             }
         }
         Ok(())

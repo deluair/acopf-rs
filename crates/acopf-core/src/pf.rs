@@ -211,9 +211,8 @@ impl State {
         }
     }
 
-    fn solve(&mut self, case: &Case, method: Method) -> Result<(), String> {
+    fn solve(&mut self, case: &Case, method: Method, net: &Network) -> Result<(), String> {
         let l = Layout::new(&self.kind);
-        let net = Network::build(case);
         let mut ps: Vec<_> = case.buses.iter().map(|b| -b.pd).collect();
         let mut qs: Vec<_> = case.buses.iter().map(|b| -b.qd).collect();
         for (k, g) in case.gens.iter().enumerate() {
@@ -237,9 +236,10 @@ impl State {
             )
         };
         let mut factor: Option<Lu> = None;
+        let mut before = vec![[0.; 2]; if nr { ps.len() } else { 0 }];
         for _ in 0..100 {
             jac.clear();
-            self.evaluate(&net, &l, nr.then_some(&mut jac));
+            self.evaluate(net, &l, nr.then_some(&mut jac));
             for i in 0..ps.len() {
                 if l.a[i] != FIXED {
                     rhs[l.a[i]] = ps[i] - self.p[i];
@@ -256,12 +256,42 @@ impl State {
             }
             self.iterations += 1;
             if nr {
+                let initial = rhs.iter().map(|v| v.abs()).fold(0., f64::max);
                 if let Some(lu) = &mut factor {
                     lu.refactor(&jac)?;
                 } else {
                     factor = Some(Lu::new(n, &jac)?);
                 }
                 factor.as_ref().unwrap().solve(&mut rhs)?;
+                for (i, v) in before.iter_mut().enumerate() {
+                    *v = [self.vm[i], self.va[i]];
+                }
+                let mut alpha = 1.;
+                loop {
+                    for (i, &[vm, va]) in before.iter().enumerate() {
+                        if l.a[i] != FIXED {
+                            self.va[i] = va + alpha * rhs[l.a[i]];
+                        }
+                        if l.m[i] != FIXED {
+                            self.vm[i] = vm + alpha * rhs[l.na + l.m[i]];
+                        }
+                    }
+                    if self.vm.iter().all(|v| *v > 0. && v.is_finite()) {
+                        self.evaluate(net, &l, None);
+                        let bound = initial * (1. - 1e-4 * alpha);
+                        if (0..ps.len()).all(|i| {
+                            (l.a[i] == FIXED || (ps[i] - self.p[i]).abs() <= bound)
+                                && (l.m[i] == FIXED || (qs[i] - self.q[i]).abs() <= bound)
+                        }) {
+                            break;
+                        }
+                    }
+                    alpha *= 0.5;
+                    if alpha < 1e-8 {
+                        return Err(format!("Newton line search stalled at {initial:e} pu"));
+                    }
+                }
+                continue;
             } else if let Some(bp) = &bp {
                 for (i, &h) in l.a.iter().enumerate() {
                     if h != FIXED {
@@ -276,7 +306,7 @@ impl State {
                 }
             }
             if let Some(bq) = &bq {
-                self.evaluate(&net, &l, None);
+                self.evaluate(net, &l, None);
                 for (i, &k) in l.m.iter().enumerate() {
                     if k != FIXED {
                         rhs[l.na + k] = (qs[i] - self.q[i]) / self.vm[i];
@@ -315,9 +345,10 @@ impl State {
             self.pg[k] = g.p;
             self.qg[k] = g.q.clamp(g.qmin, g.qmax);
         }
+        let net = Network::build(case);
         let mut slack = reference;
         loop {
-            self.solve(case, method)?;
+            self.solve(case, method, &net)?;
             let first = units[slack][0];
             self.pg[first] = self.p[slack] + case.buses[slack].pd
                 - units[slack][1..].iter().map(|&k| self.pg[k]).sum::<f64>();
@@ -499,7 +530,209 @@ pub fn power_flow_with_taps(
             lmp_p: Vec::new(),
             lmp_q: Vec::new(),
             iterations: state.iterations,
-        },
+        }
+        .checked()?,
         taps,
     ))
+}
+
+/// Prepared chronological XB/BX power flow. Each new trace starts at the case
+/// voltages. Reuse the sparse factors until a reactive limit requires switching.
+pub struct ProfileFlow<'a> {
+    case: &'a Case,
+    method: Method,
+    net: Network,
+    bp: Option<Lu>,
+    bq: Option<Lu>,
+    angle: Vec<usize>,
+    magnitude: Vec<usize>,
+    p: Vec<f64>,
+    q: Vec<f64>,
+    limits: Vec<(usize, f64, f64)>,
+    vm: Vec<f64>,
+    va: Vec<f64>,
+    coupling: Vec<[f64; 4]>,
+    active: Vec<f64>,
+    reactive: Vec<f64>,
+    rhs: Vec<f64>,
+}
+
+impl<'a> ProfileFlow<'a> {
+    pub fn new(case: &'a Case, method: Method) -> Result<Self, String> {
+        case.validate()?;
+        if method == Method::Newton {
+            return Err("profile flow requires XB or BX".into());
+        }
+        let n = case.buses.len();
+        let kind: Vec<_> = case.buses.iter().map(|b| b.kind).collect();
+        let layout = Layout::new(&kind);
+        let mut p: Vec<_> = case.buses.iter().map(|b| -b.pd).collect();
+        let mut q = vec![0.; n];
+        let mut bounds = vec![None; n];
+        for g in &case.gens {
+            p[g.bus] += g.p;
+            q[g.bus] += g.q.clamp(g.qmin, g.qmax);
+            let (lo, hi) = bounds[g.bus].get_or_insert((0., 0.));
+            *lo += g.qmin;
+            *hi += g.qmax;
+        }
+        let mut limits = Vec::new();
+        for (i, b) in case.buses.iter().enumerate() {
+            if b.kind != Kind::Pq {
+                let (lo, hi) = bounds[i].ok_or_else(|| format!("no regulator at bus {}", b.id))?;
+                limits.push((i, lo, hi));
+            }
+        }
+        Ok(Self {
+            case,
+            method,
+            net: Network::build(case),
+            bp: layout.factor(case, method, true)?,
+            bq: layout.factor(case, method, false)?,
+            angle: (0..n).filter(|&i| kind[i] != Kind::Slack).collect(),
+            magnitude: (0..n).filter(|&i| kind[i] == Kind::Pq).collect(),
+            p,
+            q,
+            limits,
+            vm: vec![0.; n],
+            va: vec![0.; n],
+            coupling: vec![[0.; 4]; case.branches.len()],
+            active: vec![0.; n],
+            reactive: vec![0.; n],
+            rhs: vec![0.; n],
+        })
+    }
+
+    fn reset(&mut self) {
+        for (i, b) in self.case.buses.iter().enumerate() {
+            self.vm[i] = b.vm;
+            self.va[i] = b.va;
+        }
+        self.rotate();
+        self.evaluate::<false>();
+    }
+
+    // The magnitude correction leaves all angle differences unchanged.
+    // Cache both directional coefficients while forming the Q right hand side.
+    fn rotate(&mut self) {
+        for ((v, &(_, b)), out) in self.vm.iter().zip(&self.net.diag).zip(&mut self.reactive) {
+            *out = -b * v * v;
+        }
+        for (&(i, j, [(g, b), (h, d)]), coeff) in self.net.edges.iter().zip(&mut self.coupling) {
+            let (s, c) = (self.va[i] - self.va[j]).sin_cos();
+            let v = self.vm[i] * self.vm[j];
+            *coeff = [
+                g.mul_add(c, b * s),
+                g.mul_add(s, -b * c),
+                h.mul_add(c, -d * s),
+                (-h).mul_add(s, -d * c),
+            ];
+            self.reactive[i] = v.mul_add(coeff[1], self.reactive[i]);
+            self.reactive[j] = v.mul_add(coeff[3], self.reactive[j]);
+        }
+    }
+
+    // Only recheck Q at the corrected magnitude once P has converged.
+    fn evaluate<const REACTIVE: bool>(&mut self) {
+        let out = if REACTIVE {
+            &mut self.reactive
+        } else {
+            &mut self.active
+        };
+        for ((v, &(g, b)), value) in self.vm.iter().zip(&self.net.diag).zip(out.iter_mut()) {
+            *value = v * v * if REACTIVE { -b } else { g };
+        }
+        let k = usize::from(REACTIVE);
+        for (&(i, j, _), coeff) in self.net.edges.iter().zip(&self.coupling) {
+            let v = self.vm[i] * self.vm[j];
+            out[i] = v.mul_add(coeff[k], out[i]);
+            out[j] = v.mul_add(coeff[k + 2], out[j]);
+        }
+    }
+
+    /// Scale demand (both P and Q) and active setpoints. Write hour-major
+    /// [magnitude in pu, angle in radians] and return the number of switched hours.
+    pub fn solve(&mut self, factors: &[f64], out: &mut [[f64; 2]]) -> Result<usize, String> {
+        let n = self.vm.len();
+        if factors.len().checked_mul(n) != Some(out.len()) {
+            return Err("expected one voltage per hour and bus".into());
+        }
+        self.reset();
+        let mut switched = 0;
+        for (hour, (&scale, row)) in factors.iter().zip(out.chunks_exact_mut(n)).enumerate() {
+            if !scale.is_finite() || scale < 0. {
+                return Err(format!("invalid scale at hour {hour}"));
+            }
+            self.fixed(scale).map_err(|e| format!("hour {hour}: {e}"))?;
+            if self.limits.iter().any(|&(i, lo, hi)| {
+                let q = self.reactive[i] + self.case.buses[i].qd * scale;
+                !(lo - TOL..=hi + TOL).contains(&q)
+            }) {
+                let mut c = self.case.clone();
+                for b in &mut c.buses {
+                    b.pd *= scale;
+                    b.qd *= scale;
+                }
+                for g in &mut c.gens {
+                    g.p *= scale;
+                }
+                let s =
+                    power_flow(&c, self.method, &[]).map_err(|e| format!("hour {hour}: {e}"))?;
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = [s.vm[i], s.va[i]];
+                }
+                switched += 1;
+                self.reset();
+            } else {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = [self.vm[i], self.va[i]];
+                }
+            }
+        }
+        Ok(switched)
+    }
+
+    fn fixed(&mut self, scale: f64) -> Result<(), String> {
+        const EPS: f64 = 1e-12;
+        let buses = &self.case.buses;
+        for _ in 0..100 {
+            let mut converged = true;
+            for (k, &i) in self.angle.iter().enumerate() {
+                let mismatch = self.p[i] * scale - self.active[i];
+                converged &= mismatch.abs() <= EPS;
+                self.rhs[k] = mismatch / self.vm[i];
+            }
+            if converged {
+                self.evaluate::<true>();
+                if self
+                    .magnitude
+                    .iter()
+                    .all(|&i| (self.q[i] - buses[i].qd * scale - self.reactive[i]).abs() <= EPS)
+                {
+                    return Ok(());
+                }
+            }
+            if let Some(lu) = &self.bp {
+                lu.solve(&mut self.rhs[..self.angle.len()])?;
+                for (&i, &d) in self.angle.iter().zip(&self.rhs) {
+                    self.va[i] += d;
+                }
+            }
+            self.rotate();
+            if let Some(lu) = &self.bq {
+                for (k, &i) in self.magnitude.iter().enumerate() {
+                    self.rhs[k] = (self.q[i] - buses[i].qd * scale - self.reactive[i]) / self.vm[i];
+                }
+                lu.solve(&mut self.rhs[..self.magnitude.len()])?;
+                for (&i, &d) in self.magnitude.iter().zip(&self.rhs) {
+                    self.vm[i] += d;
+                    if self.vm[i] <= 0. || !self.vm[i].is_finite() {
+                        return Err("invalid voltage".into());
+                    }
+                }
+            }
+            self.evaluate::<false>();
+        }
+        Err("profile power flow did not converge".into())
+    }
 }

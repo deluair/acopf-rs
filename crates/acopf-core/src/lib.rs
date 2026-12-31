@@ -68,6 +68,30 @@ use lu::Lu;
 mod opf;
 pub use opf::{opf, Coordinates};
 mod pf;
-pub use pf::{power_flow, power_flow_with_taps, Method, Network, Oltc};
+pub use pf::{power_flow, power_flow_with_taps, Method, Network, Oltc, ProfileFlow};
 mod conic;
 pub use conic::{relax, Relaxation};
+
+mod profile;
+pub use profile::Profile;
+
+impl Solution {
+    fn checked(self) -> Result<Self, String> {
+        if !self.cost.is_finite()
+            || self.vm.iter().any(|v| *v <= 0.)
+            || [
+                &self.vm,
+                &self.va,
+                &self.pg,
+                &self.qg,
+                &self.lmp_p,
+                &self.lmp_q,
+            ]
+            .iter()
+            .any(|xs| xs.iter().any(|v| !v.is_finite()))
+        {
+            return Err("invalid voltage or nonfinite solver output".into());
+        }
+        Ok(self)
+    }
+}

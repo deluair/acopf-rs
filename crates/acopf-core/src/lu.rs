@@ -38,6 +38,9 @@ impl Lu {
             slots[k] = rows.len() - 1;
             values[slots[k]] += v;
         }
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err("nonfinite matrix entry after summation".into());
+        }
         for j in 0..n {
             cols[j + 1] += cols[j]
         }
@@ -68,11 +71,35 @@ impl Lu {
                 slots,
             };
             if num.is_null() {
-                return Err("singular matrix".into());
+                return Err(lu.failure());
             }
             Ok(lu)
         }
     }
+    // A minimum-norm dispatch would hide nonunique multipliers. Diagnose
+    // small failed factors with an SVD, without densifying large networks.
+    fn failure(&self) -> String {
+        let n = self.cols.len() - 1;
+        let status = self.common.borrow();
+        if n <= 256 {
+            let mut a = nalgebra::DMatrix::zeros(n, n);
+            for j in 0..n {
+                for k in self.cols[j] as usize..self.cols[j + 1] as usize {
+                    a[(self.rows[k] as usize, j)] = self.values[k];
+                }
+            }
+            if let Some(svd) = nalgebra::linalg::SVD::try_new(a, false, false, f64::EPSILON, 1000) {
+                let tol = n as f64 * f64::EPSILON * svd.singular_values[0];
+                let rank = svd.singular_values.iter().filter(|&&x| x > tol).count();
+                return format!("KLU failure {}, SVD rank {rank}/{n}", status.status);
+            }
+        }
+        format!(
+            "KLU failure {}, numerical rank {}/{n}",
+            status.status, status.numerical_rank
+        )
+    }
+
     pub fn refactor(&mut self, a: &[(usize, usize, f64)]) -> Result<(), String> {
         self.update(a, false)
     }
@@ -83,12 +110,16 @@ impl Lu {
         self.values.fill(0.);
         for (&(i, j, x), &k) in a.iter().zip(&self.slots) {
             if !x.is_finite()
+                || j >= self.cols.len() - 1
                 || self.rows[k] as usize != i
                 || !(self.cols[j]..self.cols[j + 1]).contains(&(k as i32))
             {
                 return Err("invalid matrix update".into());
             }
             self.values[k] += x;
+            if !self.values[k].is_finite() {
+                return Err("nonfinite matrix entry after summation".into());
+            }
         }
         unsafe {
             let c = self.common.get_mut();
@@ -112,7 +143,7 @@ impl Lu {
                     c,
                 );
                 if self.num.is_null() {
-                    return Err("singular refactorization".into());
+                    return Err(self.failure());
                 }
             }
         }

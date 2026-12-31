@@ -156,8 +156,13 @@ impl Model {
             self.term(&idx, w * (-b.bs), n + i, y, true);
             self.bounds(&idx, w, b.vmin * b.vmin, b.vmax * b.vmax, y, z);
             if b.kind == Kind::Slack {
-                let t = if polar { d } else { Jet::angle(a, d) };
-                self.bounds(&idx, t, b.va, b.va, y, z);
+                if polar {
+                    self.bounds(&idx, d, b.va, b.va, y, z);
+                } else {
+                    let (sin, cos) = b.va.sin_cos();
+                    self.bounds(&idx, d * cos - a * sin, 0., 0., y, z);
+                    self.bounds(&idx, a * cos + d * sin, 0., f64::INFINITY, y, z);
+                }
             }
         }
         for (i, g) in case.gens.iter().enumerate() {
@@ -277,6 +282,7 @@ pub fn opf(case: &Case, coord: Coordinates) -> Result<Solution, String> {
     let mut rhs = vec![0.; nz + s.len()];
     let mut original = rhs.clone();
     let mut error = rhs.clone();
+    let mut scale = rhs.clone();
     let mut lu: Option<Lu> = None;
     for iter in 0..120 {
         m.update(case, coord, &x, &y, &z);
@@ -322,7 +328,7 @@ pub fn opf(case: &Case, coord: Coordinates) -> Result<Solution, String> {
                 .map(|(g, p)| (g.c2 * p + g.c1) * p + g.c0)
                 .sum();
             let price = |v: &[f64]| v.iter().map(|a| a * SCALE / case.base).collect();
-            return Ok(Solution {
+            return Solution {
                 vm,
                 va,
                 pg,
@@ -331,7 +337,8 @@ pub fn opf(case: &Case, coord: Coordinates) -> Result<Solution, String> {
                 lmp_p: price(&y[..n]),
                 lmp_q: price(&y[n..2 * n]),
                 iterations: iter,
-            });
+            }
+            .checked();
         }
         if let Some(f) = &mut lu {
             f.refactor(&m.h)?
@@ -351,10 +358,29 @@ pub fn opf(case: &Case, coord: Coordinates) -> Result<Solution, String> {
             let factor = lu.as_mut().unwrap();
             original.copy_from_slice(&rhs);
             factor.solve(&mut rhs)?;
-            for pass in 0..3 {
+            for pass in 0..=3 {
                 error.copy_from_slice(&original);
+                if pass == 3 {
+                    for (s, b) in scale.iter_mut().zip(&original) {
+                        *s = 1. + b.abs();
+                    }
+                }
                 for &(i, j, v) in &m.h {
-                    error[i] -= v * rhs[j]
+                    let product = v * rhs[j];
+                    error[i] -= product;
+                    if pass == 3 {
+                        scale[i] += product.abs();
+                    }
+                }
+                if pass == 3 {
+                    if error
+                        .iter()
+                        .zip(&scale)
+                        .any(|(e, s)| !e.is_finite() || !s.is_finite() || e.abs() > 1e-10 * s)
+                    {
+                        return Err("KKT refinement failed backward error check".into());
+                    }
+                    break;
                 }
                 if norm(&error) < 1e-12 {
                     break;
@@ -373,7 +399,14 @@ pub fn opf(case: &Case, coord: Coordinates) -> Result<Solution, String> {
                 ds[i] -= v * rhs[k]
             }
             let tau = if correct { 0.9995 } else { 1. };
-            let (ap, ad) = (step(&s, &ds, tau), step(&z, &dz, tau));
+            let (mut ap, ad) = (step(&s, &ds, tau), step(&z, &dz, tau));
+            if coord == Coordinates::Polar {
+                for k in (0..2 * n).step_by(2) {
+                    if rhs[k] < 0. {
+                        ap = ap.min(-tau * x[k] / rhs[k]);
+                    }
+                }
+            }
             if correct {
                 advance(&mut x, &rhs[..nx], ap);
                 advance(&mut s, &ds, ap);

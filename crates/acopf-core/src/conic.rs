@@ -205,9 +205,13 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
         if lo > -TAU && hi < TAU && hi - lo <= PI {
             a.le(&[(r, lo.sin()), (s, -orientation * lo.cos())], 0.);
             a.le(&[(r, -hi.sin()), (s, orientation * hi.cos())], 0.);
-            if hi == lo {
-                a.le(&[(r, -lo.cos()), (s, -orientation * lo.sin())], 0.)
-            }
+            // Project the annular sector onto its angular bisector.
+            let mid = (lo + hi) / 2.;
+            let radius = case.buses[i].vmin * case.buses[j].vmin;
+            a.le(
+                &[(r, -mid.cos()), (s, -orientation * mid.sin())],
+                -radius * ((hi - lo) / 2.).cos(),
+            );
         }
         if model == Relaxation::Qc {
             // Align the angle difference with the canonical W orientation.
@@ -252,6 +256,9 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
     let mat = CscMatrix::new_from_triplets(a.rhs.len(), n, a.rows, a.cols, a.values);
     let settings = DefaultSettings {
         verbose: false,
+        tol_gap_abs: 1e-10,
+        tol_gap_rel: 1e-10,
+        tol_feas: 1e-10,
         static_regularization_constant: 1e-10,
         max_step_fraction: 0.95,
         ..Default::default()
@@ -264,7 +271,7 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
         return Err(format!("conic solver: {:?}", result.status));
     }
     let extract = |ids: Vec<usize>| ids.into_iter().map(|id| result.x[id]).collect();
-    Ok(Solution {
+    Solution {
         vm: w.iter().map(|&id| result.x[id].sqrt()).collect(),
         va: extract(theta),
         pg: extract(pg),
@@ -279,5 +286,6 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
             .map(|&(_, q)| result.z[q] * scale / case.base)
             .collect(),
         iterations: result.iterations as usize,
-    })
+    }
+    .checked()
 }

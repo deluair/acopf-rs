@@ -1,37 +1,41 @@
-//! Print raw block durations (ns), then per-bus injections, for benchmarks/check.py.
-use acopf_core::Case;
+//! In-process chronological AC flow timing. Output pairs follow block times.
+use acopf_core::{Case, Method, Profile, ProfileFlow};
 use std::{env, fs, hint::black_box, time::Instant};
 
 fn main() -> Result<(), String> {
     let mut args = env::args().skip(1);
-    let path = args.next().ok_or("usage: bench CASE RUNS REPEATS")?;
-    let mut count = || {
-        args.next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .ok_or("expected positive integer")
-    };
-    let runs = count()?;
-    let repeats = count()?;
+    let path = args.next().ok_or("usage: bench CASE RUNS PROFILE...")?;
+    let runs = args
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or("missing runs")?;
     let case = Case::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
-    let vm: Vec<_> = case.buses.iter().map(|b| b.vm).collect();
-    let va: Vec<_> = case.buses.iter().map(|b| b.va).collect();
-    let network = acopf_core::Network::build(&case);
-    let mut p = vec![[0.; 2]; vm.len()];
-    let mut q = vec![[0.; 2]; vm.len()];
+    let mut solver = ProfileFlow::new(&case, Method::Xb)?;
+    let mut profiles = Vec::new();
+    for path in args {
+        let profile = Profile::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+        profiles.push((
+            profile.peak_factors(),
+            vec![[0.; 2]; profile.timestamps.len() * case.buses.len()],
+        ));
+    }
     for run in 0..=runs {
         let start = Instant::now();
-        for _ in 0..repeats {
-            network.injections(black_box(&vm), black_box(&va), &mut p, &mut q);
-            black_box((&p, &q));
+        for (factors, out) in &mut profiles {
+            if solver.solve(black_box(factors), out)? != 0 {
+                return Err("benchmark requires unchanged regulator set".into());
+            }
+            black_box(out);
         }
         let nanos = start.elapsed().as_nanos();
         if run > 0 {
             println!("{nanos}");
         }
     }
-    for [active, reactive] in q {
-        println!("{active} {reactive}");
+    for (_, out) in profiles {
+        for [vm, va] in out {
+            println!("{vm} {va}");
+        }
     }
     Ok(())
 }
