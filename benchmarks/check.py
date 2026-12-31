@@ -9,7 +9,7 @@ import statistics
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -118,7 +118,7 @@ def main():
                 cpu = line.partition(":")[2].strip()
                 break
     report = {
-        "utc": datetime.now(timezone.utc).isoformat(),
+        "utc": datetime.now(UTC).isoformat(),
         "host": [platform.system(), platform.release(), platform.machine(), cpu],
         "rustc": output("rustc", "--version"),
         "clang": output("clang", "--version").splitlines()[0],
