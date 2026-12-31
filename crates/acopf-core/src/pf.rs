@@ -39,13 +39,15 @@ struct State {
 }
 
 // Each directional term is kept separate, including parallel transformers.
-struct Network {
+/// Preassembled network for repeated injection evaluations at fixed taps.
+pub struct Network {
     diag: Vec<(f64, f64)>,
     edges: Vec<Edge>,
 }
 
 impl Network {
-    fn build(case: &Case) -> Self {
+    /// Input buses and branch endpoints must be valid.
+    pub fn build(case: &Case) -> Self {
         let mut diag: Vec<_> = case.buses.iter().map(|b| (b.gs, b.bs)).collect();
         let mut edges = Vec::with_capacity(case.branches.len());
         for e in &case.branches {
@@ -57,6 +59,34 @@ impl Network {
             edges.push((e.f, e.t, [ft, tf]));
         }
         Self { diag, edges }
+    }
+    /// Overwrite (P,Q) in bus order. Scratch stores the rectangular voltages.
+    pub fn injections(
+        &self,
+        vm: &[f64],
+        va: &[f64],
+        scratch: &mut [[f64; 2]],
+        out: &mut [[f64; 2]],
+    ) {
+        let n = self.diag.len();
+        assert!(vm.len() == n && va.len() == n && scratch.len() == n && out.len() == n);
+        for i in 0..n {
+            let (s, c) = va[i].sin_cos();
+            let v = vm[i];
+            scratch[i] = [v * c, v * s];
+            let (g, b) = self.diag[i];
+            out[i] = [v * v * g, -v * v * b];
+        }
+        for &(i, j, [(g, b), (h, d)]) in &self.edges {
+            let [x, y] = scratch[i];
+            let [u, v] = scratch[j];
+            let r = x.mul_add(u, y * v);
+            let t = y.mul_add(u, -x * v);
+            out[i][0] = g.mul_add(r, b.mul_add(t, out[i][0]));
+            out[i][1] = g.mul_add(t, (-b).mul_add(r, out[i][1]));
+            out[j][0] = h.mul_add(r, (-d).mul_add(t, out[j][0]));
+            out[j][1] = (-h).mul_add(t, (-d).mul_add(r, out[j][1]));
+        }
     }
 }
 
@@ -283,7 +313,7 @@ impl State {
         }
         for (k, g) in case.gens.iter().enumerate() {
             self.pg[k] = g.p;
-            self.qg[k] = g.q;
+            self.qg[k] = g.q.clamp(g.qmin, g.qmax);
         }
         let mut slack = reference;
         loop {
@@ -361,6 +391,7 @@ pub fn power_flow_with_taps(
     controls: &[Oltc],
 ) -> Result<(Solution, Vec<f64>), String> {
     let n = case.buses.len();
+    case.validate()?;
     let mut units = vec![Vec::new(); n];
     for (k, g) in case.gens.iter().enumerate() {
         if g.bus >= n || !g.qmin.is_finite() || !g.qmax.is_finite() || g.qmin > g.qmax {

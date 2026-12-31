@@ -1,0 +1,109 @@
+{
+  "utc": "2026-12-31T01:10:49.814704+00:00",
+  "host": [
+    "Darwin",
+    "27.3.0",
+    "arm64",
+    "Apple M5 Max"
+  ],
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "clang_flags": [
+    "-std=c11",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-Werror"
+  ],
+  "python": "3.12.14",
+  "numpy": "2.6.0",
+  "scipy": "1.18.1",
+  "pypower": "5.1.21",
+  "opf_absolute_cost_error": {
+    "case9_polar": 3.727482180693187e-07,
+    "case9_rect": 3.2346815714845434e-07,
+    "case14_polar": 1.3622020560433157e-06,
+    "case14_rect": 1.3628286978928372e-06,
+    "case118_polar": 8.370407158508897e-07,
+    "case118_rect": 8.681963663548231e-07
+  },
+  "case": "cases/case118.m",
+  "input_sha256": "96a29ba9979e1decbd55f49a365cbda59caf3389d93df707d2f199f0d0cb2343",
+  "kernel": "polar voltages to nodal P,Q (pu), SciPy preassembled CSR Ybus",
+  "checksum": "interleaved P,Q in bus order, nearest 1e-9 pu, little-endian i64",
+  "warmup_blocks": 1,
+  "measured_blocks": 11,
+  "calls_per_block": 8192,
+  "results": {
+    "rust": {
+      "median_ns": 539.545654296875,
+      "block_ns": [
+        4413792,
+        4420292,
+        4422792,
+        4429625,
+        4418417,
+        4430375,
+        4423916,
+        4418417,
+        4419958,
+        4415667,
+        4370000
+      ],
+      "max_abs_error_vs_scipy_pu": 1.241229341530925e-13,
+      "checksum_sha256": "f846676f9ba429af6d6eead7c4fdff6db9a95b62cf5ccf1d1ff9493088149451",
+      "sum_nanopu": [
+        1333600258,
+        -6373929721
+      ]
+    },
+    "c": {
+      "median_ns": 554.3212890625,
+      "block_ns": [
+        4596000,
+        4594000,
+        4552000,
+        4543000,
+        4541000,
+        4543000,
+        4540000,
+        4503000,
+        4508000,
+        4538000,
+        4535000
+      ],
+      "max_abs_error_vs_scipy_pu": 1.1035616864774056e-13,
+      "checksum_sha256": "f846676f9ba429af6d6eead7c4fdff6db9a95b62cf5ccf1d1ff9493088149451",
+      "sum_nanopu": [
+        1333600258,
+        -6373929721
+      ]
+    },
+    "scipy": {
+      "median_ns": 3267.644287109375,
+      "block_ns": [
+        26768542,
+        26650542,
+        26604750,
+        26359042,
+        26638333,
+        26623500,
+        29596500,
+        28785292,
+        29441542,
+        30760542,
+        29210416
+      ],
+      "max_abs_error_vs_scipy_pu": 0.0,
+      "checksum_sha256": "f846676f9ba429af6d6eead7c4fdff6db9a95b62cf5ccf1d1ff9493088149451",
+      "sum_nanopu": [
+        1333600258,
+        -6373929721
+      ]
+    }
+  },
+  "rust_speedup": {
+    "c": 1.0273853280958778,
+    "scipy": 6.056288770164785
+  }
+}

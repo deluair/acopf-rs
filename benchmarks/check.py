@@ -10,10 +10,12 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
 import scipy
+from pypower.api import ppoption, runopf
 from scipy.sparse import csr_matrix
 
 CASE = Path("cases/case118.m")
@@ -26,22 +28,64 @@ def output(*cmd, data=None):
     return subprocess.check_output(cmd, input=data, text=True).strip()
 
 
-def network():
-    text = CASE.read_text()
-
-    def rows(key):
+def read_case(path):
+    text = path.read_text()
+    case = {
+        "version": "2",
+        "baseMVA": float(text.split("mpc.baseMVA =", 1)[1].split(";")[0]),
+    }
+    for key in ("bus", "branch", "gen", "gencost"):
         raw = text.split(f"mpc.{key} = [", 1)[1].split("];", 1)[0]
-        return np.loadtxt(io.StringIO(raw.replace(";", "")), comments="%")
+        case[key] = np.loadtxt(io.StringIO(raw.replace(";", "")), comments="%")
+    return case
 
-    base = float(text.split("mpc.baseMVA =", 1)[1].split(";")[0])
-    bus = rows("bus")
-    line = rows("branch")
+
+def verify_opf():
+    options = ppoption(
+        VERBOSE=0, OUT_ALL=0, OPF_VIOLATION=1e-9, PDIPM_GRADTOL=1e-9, PDIPM_COMPTOL=1e-9
+    )
+    errors = {}
+    for n in (9, 14, 118):
+        path = Path(f"cases/case{n}.m")
+        case = read_case(path)
+        # PIPS cannot concatenate its empty thermal block when all rates
+        # are zero. Use PYPOWER's case14 convention and verify it is slack.
+        unlimited = case["branch"][:, 5] == 0
+        case["branch"][unlimited, 5] = 9900.0
+        ref = runopf(case, options)
+        if not ref["success"]:
+            raise RuntimeError(f"PYPOWER failed for {path}")
+        flow = ref["branch"][unlimited, 13:17].reshape(-1, 2)
+        if np.any(np.linalg.norm(flow, axis=1) >= 9900 - 1):
+            raise ArithmeticError("artificial PYPOWER ceiling near binding")
+        for mode in ("polar", "rect"):
+            lines = output(TARGET / "acopf-cli", mode, path).splitlines()
+            bus = np.loadtxt(lines[3 : 3 + n], delimiter=",")
+            gen = np.loadtxt(lines[4 + n :], delimiter=",")
+            cost = float(lines[0].split(",")[1])
+            np.testing.assert_allclose(cost, ref["f"], atol=1e-5, rtol=0)
+            np.testing.assert_array_equal(bus[:, 0], ref["bus"][:, 0])
+            np.testing.assert_array_equal(gen[:, 1], ref["gen"][:, 0])
+            np.testing.assert_allclose(
+                bus[:, 1:], ref["bus"][:, [7, 8, 13, 14]], atol=1e-6, rtol=0
+            )
+            np.testing.assert_allclose(
+                gen[:, 2:], ref["gen"][:, 1:3], atol=2e-5, rtol=0
+            )
+            errors[f"case{n}_{mode}"] = abs(cost - ref["f"])
+    print("PYPOWER maximum absolute cost error", max(errors.values()))
+    return errors
+
+
+def network():
+    case = read_case(CASE)
+    bus, line, base = case["bus"], case["branch"], case["baseMVA"]
     line = line[line[:, 10] == 1]
     index = {v: k for k, v in enumerate(bus[:, 0])}
     i, j = (np.array([index[x] for x in line[:, col]]) for col in (0, 1))
     mag, angle = bus[:, 7], np.deg2rad(bus[:, 8])
     # MATPOWER uses online generator setpoints at voltage-controlled buses.
-    for gen in rows("gen"):
+    for gen in case["gen"]:
         idx = index[gen[0]]
         if gen[7] > 0 and bus[idx, 1] in (2, 3):
             mag[idx] = gen[5]
@@ -84,6 +128,7 @@ def native(raw):
 
 
 def main():
+    errors = verify_opf()
     cc = TARGET / "reference"
     flags = ["-std=c11", "-O3", "-Wall", "-Wextra", "-Werror"]
     output("clang", *flags, "benchmarks/reference.c", "-lm", "-o", cc)
@@ -126,6 +171,8 @@ def main():
         "python": platform.python_version(),
         "numpy": np.__version__,
         "scipy": scipy.__version__,
+        "pypower": version("pypower"),
+        "opf_absolute_cost_error": errors,
         "case": str(CASE),
         "input_sha256": hashlib.sha256(CASE.read_bytes()).hexdigest(),
         "kernel": "polar voltages to nodal P,Q (pu), SciPy preassembled CSR Ybus",

@@ -131,6 +131,7 @@ impl Program {
 /// currency per MW or MVAr (per cost period). SOCP has no bus-angle variables.
 /// Neither relaxed dispatch nor QC angles certify a feasible AC point.
 pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
+    case.validate()?;
     let mut a = Program::default();
     let mut w = Vec::new();
     let mut v = Vec::new();
@@ -238,7 +239,11 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
             a.add(rp, &p, 1.);
             a.add(rq, &q, 1.);
             if line.rate > 0. {
-                a.soc(&[(line.rate, &[]), (0., &p), (0., &q)])
+                // Normalize the cones so high ratings do not dominate residuals.
+                let scale = 1. / line.rate.max(1.);
+                let ps = p.map(|(i, x)| (i, x * scale));
+                let qs = q.map(|(i, x)| (i, x * scale));
+                a.soc(&[(line.rate * scale, &[]), (0., &ps), (0., &qs)])
             }
         }
     }
@@ -247,6 +252,8 @@ pub fn relax(case: &Case, model: Relaxation) -> Result<Solution, String> {
     let mat = CscMatrix::new_from_triplets(a.rhs.len(), n, a.rows, a.cols, a.values);
     let settings = DefaultSettings {
         verbose: false,
+        static_regularization_constant: 1e-10,
+        max_step_fraction: 0.95,
         ..Default::default()
     };
     let mut solver = DefaultSolver::new(&h, &a.q, &mat, &a.rhs, &a.cones, settings)

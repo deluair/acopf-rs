@@ -16,12 +16,13 @@ fn main() -> Result<(), String> {
     let case = Case::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
     let vm: Vec<_> = case.buses.iter().map(|b| b.vm).collect();
     let va: Vec<_> = case.buses.iter().map(|b| b.va).collect();
-    let mut p = vec![0.0; vm.len()];
-    let mut q = vec![0.0; vm.len()];
+    let network = acopf_core::Network::build(&case);
+    let mut p = vec![[0.; 2]; vm.len()];
+    let mut q = vec![[0.; 2]; vm.len()];
     for run in 0..=runs {
         let start = Instant::now();
         for _ in 0..repeats {
-            case.injections(black_box(&vm), black_box(&va), &mut p, &mut q);
+            network.injections(black_box(&vm), black_box(&va), &mut p, &mut q);
             black_box((&p, &q));
         }
         let nanos = start.elapsed().as_nanos();
@@ -29,7 +30,7 @@ fn main() -> Result<(), String> {
             println!("{nanos}");
         }
     }
-    for (active, reactive) in p.iter().zip(q) {
+    for [active, reactive] in q {
         println!("{active} {reactive}");
     }
     Ok(())
